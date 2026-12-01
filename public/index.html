@@ -104,11 +104,18 @@ function matchupContext(p,date,gameId,teamName){
  const rows=p?history(p,date).filter(r=>r.source==='ESPN final box score'):[];
  const h2h=rows.filter(r=>{const g=db.slates[r.date]?.games?.find(g=>g.id===r.gameId);return !!opp&&g?.teams?.some(t=>t.id===opp.id)&&g.teams.some(t=>t.name===r.team&&t.id!==opp.id)});
  const rate=rs=>rs.length?rs.filter(r=>r.value>=p.target).length+'/'+rs.length:'Unavailable';
- return {opponent:opp?.name||'Unknown',b2b,rest:rest===null?'Unknown':String(rest),h2h:rate(h2h),recent:rate(rows.slice(0,5))};
+ const venue=team?.homeAway||null;
+ const venueRows=rows.filter(r=>{const g=db.slates[r.date]?.games?.find(g=>g.id===r.gameId);return !!venue&&g?.teams?.some(t=>t.name===r.team&&t.homeAway===venue)});
+ const mins=p?Object.entries(db.slates).filter(([d])=>d<date).flatMap(([d,s])=>Object.values(s.playerStats||{}).flat().filter(r=>r.status==='played'&&norm(r.name)===norm(p.name)&&Number.isFinite(r.minutes)).map(r=>({d,value:r.minutes}))).sort((a,b)=>b.d.localeCompare(a.d)).slice(0,5):[];
+ const minAvg=mins.length?(mins.reduce((s,r)=>s+r.value,0)/mins.length).toFixed(1)+' ('+mins.length+' games)':'Unavailable';
+ const defense=opp?prior.flatMap(([d,s])=>(s.games||[]).filter(g=>g.final&&g.teams?.some(t=>t.id===opp.id)).map(g=>g.teams.find(t=>t.id!==opp.id)?.score)).filter(v=>v!==undefined&&v!==null&&String(v).trim()!==''&&Number.isFinite(Number(v))).slice(0,10):[];
+ const allowed=defense.length?(defense.reduce((sum,v)=>sum+Number(v),0)/defense.length).toFixed(1)+' ('+defense.length+' games)':'Unavailable';
+
+ return {opponent:opp?.name||'Unknown',b2b,rest:rest===null?'Unknown':String(rest),h2h:rate(h2h),recent:rate(rows.slice(0,5)),venue:venue||'Unknown',venueRate:rate(venueRows),minAvg,allowed};
 }
 function matchupMarkup(p,date,a){
  const c=matchupContext(p,date,a.gameId,a.team);
- return '<div class="lab-evidence"><div><small>Back-to-back</small><b>'+esc(c.b2b)+'</b></div><div><small>Rest days*</small><b>'+esc(c.rest)+'</b></div><div><small>vs opponent</small><b>'+esc(c.h2h)+'</b></div><div><small>Recent L5</small><b>'+esc(c.recent)+'</b></div></div><small>Opponent: '+esc(c.opponent)+' · *Since last recorded team game. Individual defender, injury and usage data unavailable.</small>';
+ return '<div class="lab-evidence"><div><small>Back-to-back</small><b>'+esc(c.b2b)+'</b></div><div><small>Rest days*</small><b>'+esc(c.rest)+'</b></div><div><small>vs opponent</small><b>'+esc(c.h2h)+'</b></div><div><small>Recent L5</small><b>'+esc(c.recent)+'</b></div></div><small>Opponent: '+esc(c.opponent)+' · *Since last recorded team game.</small><div class="lab-evidence"><div><small>Venue</small><b>'+esc(c.venue)+'</b></div><div><small>Same venue history</small><b>'+esc(c.venueRate)+'</b></div><div><small>Recent minutes avg</small><b>'+esc(c.minAvg)+'</b></div><div><small>Opponent points allowed avg</small><b>'+esc(c.allowed)+'</b></div></div><small>Points allowed is an unadjusted team statistic, not individual defensive matchup data. Injury, defender and usage data unavailable.</small>';
 }
 function renderMatchupOverview(){
  const date=$('labdate').value,s=db.slates[date],games=(s?.games||[]).filter(g=>g.state==='pre'&&!g.final&&Date.parse(g.date)>Date.now());
