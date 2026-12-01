@@ -79,11 +79,38 @@ async function api(path){let r=await fetch(API+path,{cache:'no-store',signal:Abo
 function rosterNames(obj){let out=[];function walk(x){if(!x||typeof x!=='object')return;if(Array.isArray(x)){x.forEach(walk);return}if((x.fullName||x.displayName)&&x.id&&(!x.team||x.position||x.jersey))out.push(x.fullName||x.displayName);for(let key of ['athletes','items','players'])if(x[key])walk(x[key])}walk(obj.athletes||obj);return [...new Set(out.map(norm))]}
 function parseValue(raw,stat){if(raw===undefined||raw===null||raw===''||raw==='--'||raw==='-')return null;let x=stat==='3PM'?String(raw).split('-')[0]:raw;return /^\d+$/.test(String(x))?Number(x):null}
 function findLabel(labels,stat){let options=stat==='3PM'?['3PT','3PM','3FG','3PTM']:stat==='REB'?['REB','TRB']: [stat];return labels.findIndex(l=>options.includes(String(l).toUpperCase()))}
-function importBox(box,date,game){let count=0;for(const team of box?.boxscore?.players||[]){for(const block of team.statistics||[]){let labels=block.labels||block.names||block.keys||[];for(const a of block.athletes||[]){let name=a.athlete?.displayName||a.athlete?.fullName;let matches=props.filter(p=>norm(p.name)===norm(name));for(const p of matches){let dnp=a.didNotPlay===true||a.active===false;let idx=findLabel(labels,p.stat);let value=idx<0?null:parseValue(a.stats?.[idx],p.stat);if(!dnp&&value===null)continue;let rec={id:p.id,date,status:dnp?'dnp':'played',value:dnp?null:value,source:'ESPN final box score',gameId:game.id,team:team.team?.displayName||'',opponent:game.name};db.results[k(date,p.id)]=rec;count++}}}}return count}
+function collectPlayerBox(box,date,game){
+ const records=new Map();
+ for(const team of box?.boxscore?.players||[]){
+  for(const block of team.statistics||[]){
+   const labels=block.labels||block.names||block.keys||[];
+   for(const row of block.athletes||[]){
+    const athlete=row.athlete||{},id=String(athlete.id||''),name=athlete.displayName||athlete.fullName;
+    if(!id||!name)continue;
+    const explicitDnp=row.didNotPlay===true;
+    const stats={};
+    for(const stat of ['PTS','REB','AST','3PM','STL','BLK']){
+     const idx=findLabel(labels,stat);
+     stats[stat]=explicitDnp||idx<0?null:parseValue(row.stats?.[idx],stat);
+    }
+    if(!explicitDnp&&Object.values(stats).every(v=>v===null))continue;
+    const previous=records.get(id);const minIndex=labels.findIndex(l=>String(l).toUpperCase()==='MIN');const rawMin=String(row.stats?.[minIndex]??'');const minutes=explicitDnp?null:/^\d+(\.\d+)?$/.test(rawMin)?Number(rawMin):/^\d+:\d{2}$/.test(rawMin)?Number(rawMin.split(':')[0])+Number(rawMin.split(':')[1])/60:null;
+    const merged={...previous?.stats,...Object.fromEntries(Object.entries(stats).filter(([,v])=>v!==null))};
+    for(const stat of ['PTS','REB','AST','3PM','STL','BLK'])if(!(stat in merged))merged[stat]=null;
+    for(const [label,parts] of Object.entries({PR:['PTS','REB'],PA:['PTS','AST'],RA:['REB','AST'],PRA:['PTS','REB','AST']}))merged[label]=parts.every(k=>Number.isInteger(merged[k]))?parts.reduce((sum,k)=>sum+merged[k],0):null;
+    const played=Object.values(merged).some(v=>v!==null);
+    records.set(id,{playerId:id,name,team:team.team?.displayName||'',teamId:String(team.team?.id||''),date,gameId:game.id,status:played?'played':'dnp',minutes:minutes??previous?.minutes??null,stats:merged,source:'ESPN final box score'});
+   }
+  }
+ }
+ return [...records.values()];
+}
+
+function importBox(box,date,game){let count=0;const rows=collectPlayerBox(box,date,game);for(const row of rows){for(const p of props.filter(p=>norm(p.name)===norm(row.name))){const value=row.stats[p.stat];if(row.status==='played'&&!Number.isInteger(value))continue;db.results[k(date,p.id)]={id:p.id,date,status:row.status,value:row.status==='dnp'?null:value,source:'ESPN final box score',gameId:game.id,team:row.team,opponent:game.name};count++}}return count;}
 let busy=false,generated=[];
-async function syncDate(date,{rosters=true}={}){let score=await api('/scoreboard?dates='+date.replaceAll('-','')+'&limit=100');if(!Array.isArray(score.events))throw Error('Unexpected scoreboard format');let games=score.events.map(e=>{let comp=e.competitions?.[0]||{};return{id:String(e.id),name:e.name||e.shortName||'Game',date:e.date,state:comp.status?.type?.state||e.status?.type?.state||'',final:comp.status?.type?.completed===true||e.status?.type?.completed===true,teams:(comp.competitors||[]).map(c=>({id:String(c.team?.id||''),name:c.team?.displayName||c.team?.name||'',score:c.score}))}});let warnings=[],count=0,rosterMap={};for(const g of games.filter(x=>x.final)){try{count+=importBox(await api('/summary?event='+encodeURIComponent(g.id)),date,g)}catch(e){warnings.push('Box score unavailable: '+g.name)}}
+async function syncDate(date,{rosters=true}={}){let score=await api('/scoreboard?dates='+date.replaceAll('-','')+'&limit=100');if(!Array.isArray(score.events))throw Error('Unexpected scoreboard format');let games=score.events.map(e=>{let comp=e.competitions?.[0]||{};return{id:String(e.id),name:e.name||e.shortName||'Game',date:e.date,state:comp.status?.type?.state||e.status?.type?.state||'',final:comp.status?.type?.completed===true||e.status?.type?.completed===true,teams:(comp.competitors||[]).map(c=>({id:String(c.team?.id||''),name:c.team?.displayName||c.team?.name||'',score:c.score}))}});let warnings=[],count=0,rosterMap={},playerStats={...db.slates[date]?.playerStats};for(const g of games.filter(x=>x.final)){try{const box=await api('/summary?event='+encodeURIComponent(g.id));const rows=collectPlayerBox(box,date,g);if(!rows.length)throw Error('No player box scores');playerStats[g.id]=rows;count+=importBox(box,date,g)}catch(e){warnings.push('Box score unavailable: '+g.name)}}
 if(rosters){const teams=[...new Map(games.filter(g=>g.state==='pre'&&!g.final).flatMap(g=>g.teams).map(t=>[t.id,t])).values()];await Promise.all(teams.filter(t=>t.id).map(async t=>{try{let names=rosterNames(await api('/teams/'+encodeURIComponent(t.id)+'/roster'));if(!names.length)throw Error('Empty roster');rosterMap[t.id]=names}catch(e){warnings.push('Roster unavailable: '+t.name)}}))}
-db.slates[date]={games,rosters:rosterMap,warnings,playerStats:db.slates[date]?.playerStats||{},at:new Date().toISOString()};db.lastSync=new Date().toISOString();persist();return {games:games.length,count,warnings};}
+db.slates[date]={games,rosters:rosterMap,warnings,playerStats,at:new Date().toISOString()};db.lastSync=new Date().toISOString();persist();return {games:games.length,count,warnings};}
 async function runSync(back=false){if(busy)return;busy=true;$('sync').disabled=$('backfill').disabled=true;try{let date=$('date').value;if(!date)throw Error('Choose a date');let dates=[date];if(back){dates=[];let d=new Date(date+'T12:00:00Z');for(let i=7;i>=1;i--){let x=new Date(d);x.setUTCDate(x.getUTCDate()-i);dates.push(x.toISOString().slice(0,10))}}let total=0,w=[];for(let d of dates){$('status').textContent='Syncing '+d+'…';try{let r=await syncDate(d,{rosters:!back});total+=r.count;w.push(...r.warnings)}catch(e){w.push(d+': '+e.message)}}$('status').textContent=`Sync attempted: ${total} player-stat records retrieved. ${w.length?w.join(' | '):'No reported errors.'} ${db.lastSync?'Last successful scoreboard sync: '+new Date(db.lastSync).toLocaleString():''}`;}catch(e){$('status').textContent='Sync failed: '+e.message}finally{busy=false;$('sync').disabled=$('backfill').disabled=false;renderAll();generated=[];renderBuilder()}}
 
 const teamCodes={'Atlanta Hawks':'ATL','Boston Celtics':'BOS','Brooklyn Nets':'BKN','Charlotte Hornets':'CHA','Chicago Bulls':'CHI','Cleveland Cavaliers':'CLE','Dallas Mavericks':'DAL','Denver Nuggets':'DEN','Detroit Pistons':'DET','Golden State Warriors':'GSW','Houston Rockets':'HOU','Indiana Pacers':'IND','LA Clippers':'LAC','Los Angeles Clippers':'LAC','Los Angeles Lakers':'LAL','Memphis Grizzlies':'MEM','Miami Heat':'MIA','Milwaukee Bucks':'MIL','Minnesota Timberwolves':'MIN','New Orleans Pelicans':'NOP','New York Knicks':'NYK','Oklahoma City Thunder':'OKC','Orlando Magic':'ORL','Philadelphia 76ers':'PHI','Phoenix Suns':'PHX','Portland Trail Blazers':'POR','Sacramento Kings':'SAC','San Antonio Spurs':'SAS','Toronto Raptors':'TOR','Utah Jazz':'UTA','Washington Wizards':'WAS'};
