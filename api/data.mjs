@@ -1,0 +1,2 @@
+import {store} from '../lib/store.mjs';
+export default async function handler(req,res){if(req.method!=='GET')return res.status(405).end();try{const rows=[];for(let offset=0;offset<1000;offset+=100){const batch=await store('?select=date,slate,results,updated_at&order=date.desc&limit=100&offset='+offset);rows.push(...batch);if(batch.length<100)break;}res.setHeader('Cache-Control','no-store');return res.status(200).json({rows,latest:rows.map(r=>r.updated_at).sort().at(-1)||null});}catch(e){return res.status(503).json({error:'Cloud data unavailable'});}}
